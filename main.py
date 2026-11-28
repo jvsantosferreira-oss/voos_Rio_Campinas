@@ -1,19 +1,24 @@
 import os
 import re
-import traceback
+import json
 import asyncio
+import traceback
 import requests
 from playwright.async_api import async_playwright
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# Parâmetros da viagem
-ORIGIN = "RIO"       # Todos os aeroportos do Rio (GIG/SDU)
-DEST = "VCP"         # Viracopos (Campinas)
-DATE_OUT = "2027-09-28"
-DATE_IN = "2027-09-30"
-MAX_DEP_HOUR = 10    # Ida até 10:59
+# Parâmetros da busca
+ORIGIN = "RIO"          # Todos os aeroportos do Rio (GIG/SDU)
+DEST = "VCP"            # Viracopos (Campinas)
+DATE_OUT_ISO = "2027-09-28"
+DATE_IN_ISO = "2027-09-30"
+DATE_OUT_BR = "28/09/2027"
+DATE_IN_BR = "30/09/2027"
+
+MAX_OUT_HOUR = 10       # Ida até 10:59
+MIN_IN_HOUR = 19        # Volta a partir de 19:00
 
 
 def send_telegram_message(message: str):
@@ -32,24 +37,22 @@ def send_telegram_message(message: str):
         "text": message,
         "disable_web_page_preview": True
     }
-
     try:
-        response = requests.post(url, json=payload, timeout=15)
-        res_data = response.json()
-        if response.status_code == 200 and res_data.get("ok"):
-            print("✅ Relatório enviado com sucesso ao Telegram!")
+        res = requests.post(url, json=payload, timeout=15)
+        if res.status_code == 200 and res.json().get("ok"):
+            print("✅ Relatório enviado ao Telegram!")
         else:
-            print(f"❌ Erro Telegram ({response.status_code}): {res_data}")
+            print(f"❌ Erro Telegram: {res.text}")
     except Exception as e:
-        print(f"❌ Falha de conexão com Telegram: {e}")
+        print(f"❌ Falha ao enviar Telegram: {e}")
 
 
 def parse_hour(time_str: str) -> int:
-    match = re.search(r'(\d{1,2}):(\d{2})', time_str)
+    match = re.search(r'(\d{1,2}):(\d{2})', str(time_str))
     if not match:
         return -1
     hour = int(match.group(1))
-    upper = time_str.upper()
+    upper = str(time_str).upper()
     if 'PM' in upper and hour < 12:
         hour += 12
     elif 'AM' in upper and hour == 12:
@@ -57,96 +60,155 @@ def parse_hour(time_str: str) -> int:
     return hour
 
 
-def extract_price_value(price_str: str) -> float:
-    digits = re.sub(r'[^\d]', '', price_str)
-    return float(digits) if digits else float('inf')
-
-
-async def accept_google_consent(page):
-    """Fecha a tela de consentimento de cookies do Google caso apareça em IPs estrangeiros."""
+def extract_price_float(price_str: str) -> float:
+    clean = re.sub(r'[^\d,]', '', price_str).replace(',', '.')
     try:
-        consent_btn = page.locator(
-            'button:has-text("Aceitar tudo"), button:has-text("Accept all"), form[action*="consent"] button'
-        ).first
-        if await consent_btn.is_visible(timeout=3000):
-            await consent_btn.click()
-            await page.wait_for_timeout(2000)
-    except Exception:
-        pass
+        return float(clean)
+    except ValueError:
+        digits = re.sub(r'[^\d]', '', price_str)
+        return float(digits) if digits else float('inf')
+
+
+async def human_type(locator, text: str):
+    await locator.click()
+    await locator.fill("")
+    for char in text:
+        await locator.type(char, delay=120)
+    await asyncio.sleep(1.2)
 
 
 # ------------------------------------------------------------------
-# 1. SCRAPER: GOOGLE FLIGHTS (Via aria-label estruturado)
+# 1. AZUL LINHAS AÉREAS (Preenchimento Real + Interceptação API)
 # ------------------------------------------------------------------
-async def scrape_google_flights(context):
-    print("🔎 [1/2] Buscando no Google Flights...")
-    flights = []
-    url = (
-        f"https://www.google.com/travel/flights?"
-        f"q=Voos%20de%20{ORIGIN}%20para%20{DEST}%20em%20{DATE_OUT}%20com%20volta%20em%20{DATE_IN}"
-        f"&hl=pt-BR&gl=BR&curr=BRL"
-    )
+async def scrape_azul(context):
+    print("🔎 [1/2] Abrindo site da Azul e preenchendo formulário...")
     page = await context.new_page()
+    api_payloads = []
+    flights = []
+
+    async def handle_response(response):
+        url = response.url.lower()
+        if any(k in url for k in ["availability", "flight", "trips", "offers"]) and response.status == 200:
+            try:
+                ct = response.headers.get("content-type", "")
+                if "json" in ct:
+                    data = await response.json()
+                    api_payloads.append(data)
+            except Exception:
+                pass
+
+    page.on("response", handle_response)
 
     try:
-        await page.goto(url, wait_until="networkidle", timeout=60000)
-        await accept_google_consent(page)
+        await page.goto("https://www.voeazul.com.br/br/pt/home", wait_until="domcontentloaded", timeout=60000)
+        await page.wait_for_timeout(4000)
 
-        # Aguarda explicitamente o carregamento de itens de voo com preço em R$
-        await page.wait_for_selector('li:has-text("R$")', timeout=20000)
-        await page.wait_for_timeout(2500)
-
-        cards = await page.query_selector_all('li')
-        seen = set()
-
-        for card in cards:
+        # Fecha banner de cookies se existir
+        for selector in ['#onetrust-accept-btn-handler', 'button:has-text("Aceitar")', 'button:has-text("Prosseguir")']:
             try:
-                text = await card.inner_text()
-                if "R$" not in text or ":" not in text:
-                    continue
-
-                # Ignora cards que não representam opções de voo (ex: filtros)
-                if not any(word in text.lower() for word in ["direto", "parada", "min", "h "]):
-                    continue
-
-                # Captura pares de horários no formato HH:MM
-                times = re.findall(r'\b\d{1,2}:\d{2}(?:\s*[AP]M)?\b', text, flags=re.IGNORECASE)
-                price_match = re.search(r'R\$\s*[\d\.]+', text)
-
-                if len(times) >= 2 and price_match:
-                    dep_time = times[0]
-                    arr_time = times[1]
-                    dep_hour = parse_hour(dep_time)
-
-                    if 0 <= dep_hour <= MAX_DEP_HOUR:
-                        airline = "Outra"
-                        for name in ["Azul", "GOL", "LATAM"]:
-                            if name.lower() in text.lower():
-                                airline = name
-                                break
-
-                        price_str = price_match.group(0).replace("\xa0", " ")
-                        unique_key = (airline, dep_time, arr_time, price_str)
-                        if unique_key not in seen:
-                            seen.add(unique_key)
-                            flights.append({
-                                "source": "Google Flights",
-                                "airline": airline,
-                                "departure": dep_time,
-                                "arrival": arr_time,
-                                "price": price_str,
-                                "price_num": extract_price_value(price_str)
-                            })
+                btn = page.locator(selector).first
+                if await btn.is_visible(timeout=2000):
+                    await btn.click()
+                    await page.wait_for_timeout(1000)
             except Exception:
-                continue
+                pass
+
+        # Preenche Origem (RIO)
+        origin_input = page.locator(
+            'input[placeholder*="Origem" i], input[aria-label*="Origem" i], input[id*="origin" i], input[name*="origin" i]'
+        ).first
+        await human_type(origin_input, ORIGIN)
+        await page.keyboard.press("ArrowDown")
+        await page.keyboard.press("Enter")
+        await page.wait_for_timeout(1000)
+
+        # Preenche Destino (VCP)
+        dest_input = page.locator(
+            'input[placeholder*="Destino" i], input[aria-label*="Destino" i], input[id*="destination" i], input[name*="destination" i]'
+        ).first
+        await human_type(dest_input, DEST)
+        await page.keyboard.press("ArrowDown")
+        await page.keyboard.press("Enter")
+        await page.wait_for_timeout(1000)
+
+        # Preenche Datas de Ida e Volta
+        date_out_input = page.locator(
+            'input[placeholder*="Ida" i], input[aria-label*="Ida" i], input[id*="departure" i]'
+        ).first
+        if await date_out_input.is_visible(timeout=3000):
+            await human_type(date_out_input, DATE_OUT_BR)
+            await page.keyboard.press("Tab")
+
+        date_in_input = page.locator(
+            'input[placeholder*="Volta" i], input[aria-label*="Volta" i], input[id*="return" i]'
+        ).first
+        if await date_in_input.is_visible(timeout=3000):
+            await human_type(date_in_input, DATE_IN_BR)
+            await page.keyboard.press("Escape")
+
+        # Clica no botão Buscar Voos
+        search_btn = page.locator(
+            'button:has-text("Buscar voos"), button:has-text("Buscar"), button[type="submit"]'
+        ).first
+        await search_btn.click()
+
+        # Aguarda carregamento dos resultados
+        await page.wait_for_timeout(12000)
+
+        # 1ª Tentativa: Extração via JSON interceptado da API da Azul
+        for payload in api_payloads:
+            raw_str = json.dumps(payload)
+            if "VCP" in raw_str and ("price" in raw_str.lower() or "fare" in raw_str.lower()):
+                # Varre objetos de voo dentro do JSON retornado
+                matches = re.findall(
+                    r'"departureDate"\s*:\s*"[^"]*T(\d{2}:\d{2})[^"]*".*?"arrivalDate"\s*:\s*"[^"]*T(\d{2}:\d{2})[^"]*".*?"(?:amount|totalPrice|price)"\s*:\s*(\d+(?:\.\d+)?)',
+                    raw_str
+                )
+                for dep, arr, val in matches:
+                    dep_h = parse_hour(dep)
+                    if 0 <= dep_h <= MAX_OUT_HOUR:
+                        price_fmt = f"R$ {float(val):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+                        flights.append({
+                            "airline": "Azul (API)",
+                            "leg": "Ida",
+                            "departure": dep,
+                            "arrival": arr,
+                            "price": price_fmt,
+                            "price_num": float(val)
+                        })
+
+        # 2ª Tentativa (Fallback): Leitura dos cards renderizados na tela
+        if not flights:
+            body_text = await page.inner_text("body")
+            blocks = re.split(r'\n{2,}', body_text)
+            seen = set()
+            for block in blocks:
+                if "R$" in block and ":" in block:
+                    times = re.findall(r'\b\d{2}:\d{2}\b', block)
+                    prices = re.findall(r'R\$\s*[\d\.]+(?:,\d{2})?', block)
+                    if len(times) >= 2 and prices:
+                        dep_h = parse_hour(times[0])
+                        if 0 <= dep_h <= MAX_OUT_HOUR:
+                            best_price = min(prices, key=extract_price_float)
+                            key = (times[0], times[1], best_price)
+                            if key not in seen:
+                                seen.add(key)
+                                flights.append({
+                                    "airline": "Azul",
+                                    "leg": "Ida",
+                                    "departure": times[0],
+                                    "arrival": times[1],
+                                    "price": best_price.replace("\xa0", " "),
+                                    "price_num": extract_price_float(best_price)
+                                })
 
         if not flights:
-            await page.screenshot(path="debug_google_flights.png", full_page=True)
-            print("📸 Screenshot salva em debug_google_flights.png (nenhum voo capturado).")
+            await page.screenshot(path="debug_azul.png", full_page=True)
+            print("📸 Screenshot salva em debug_azul.png")
 
     except Exception as e:
-        print(f"⚠️ Aviso Google Flights: {e}")
-        await page.screenshot(path="debug_google_flights_error.png")
+        print(f"⚠️ Erro Azul: {e}")
+        await page.screenshot(path="debug_azul_error.png")
     finally:
         await page.close()
 
@@ -154,59 +216,136 @@ async def scrape_google_flights(context):
 
 
 # ------------------------------------------------------------------
-# 2. SCRAPER: BUSCA DIRETA AZUL (Deep Link de Pesquisa)
+# 2. GOL LINHAS AÉREAS (Preenchimento Real + Interceptação API)
 # ------------------------------------------------------------------
-async def scrape_azul_direct(context):
-    print("🔎 [2/2] Buscando diretamente na Azul (Deep Link)...")
-    flights = []
-    # URL de deeplink de busca da Azul com origem, destino e datas preenchidos
-    url = (
-        f"https://www.voeazul.com.br/br/pt/home/selecao-voo?"
-        f"c[0].ds={ORIGIN}&c[0].std={DATE_OUT}&c[0].as={DEST}"
-        f"&c[1].ds={DEST}&c[1].std={DATE_IN}&c[1].as={ORIGIN}"
-        f"&p[0].t=ADT&p[0].c=1&p[0].cp=false&f.dl=3&f.dr=3&cc=BRL"
-    )
+async def scrape_gol(context):
+    print("🔎 [2/2] Abrindo site da GOL e preenchendo formulário...")
     page = await context.new_page()
+    api_payloads = []
+    flights = []
+
+    async def handle_response(response):
+        url = response.url.lower()
+        if any(k in url for k in ["air-bounds", "search", "offers", "flight", "availability"]) and response.status == 200:
+            try:
+                ct = response.headers.get("content-type", "")
+                if "json" in ct:
+                    data = await response.json()
+                    api_payloads.append(data)
+            except Exception:
+                pass
+
+    page.on("response", handle_response)
 
     try:
-        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
-        # Aguarda os cards de tarifa da Azul renderizarem
-        await page.wait_for_selector('[class*="flight"], [data-test*="flight"], :text("R$")', timeout=25000)
-        await page.wait_for_timeout(4000)
+        await page.goto("https://www.voegol.com.br/", wait_until="domcontentloaded", timeout=60000)
+        await page.wait_for_timeout(4500)
 
-        body_text = await page.inner_text("body")
-        # Divide em blocos que contenham horários e valores em R$
-        blocks = re.split(r'\n{2,}', body_text)
-        seen = set()
+        # Fecha banner de cookies LGPD da GOL
+        for selector in ['#onetrust-accept-btn-handler', 'button:has-text("Aceitar todos os cookies")', 'button:has-text("Concordar")']:
+            try:
+                btn = page.locator(selector).first
+                if await btn.is_visible(timeout=2000):
+                    await btn.click()
+                    await page.wait_for_timeout(1000)
+            except Exception:
+                pass
 
-        for block in blocks:
-            if "R$" in block and ":" in block:
-                times = re.findall(r'\b\d{2}:\d{2}\b', block)
-                prices = re.findall(r'R\$\s*[\d\.]+(?:,\d{2})?', block)
-                if len(times) >= 2 and prices:
-                    dep_hour = parse_hour(times[0])
-                    if 0 <= dep_hour <= MAX_DEP_HOUR:
-                        # Pega o menor preço do card (tarifa Light/Azul)
-                        best_price = min(prices, key=extract_price_value)
-                        key = (times[0], times[1], best_price)
-                        if key not in seen:
-                            seen.add(key)
-                            flights.append({
-                                "source": "Azul Direto",
-                                "airline": "Azul",
-                                "departure": times[0],
-                                "arrival": times[1],
-                                "price": best_price.replace("\xa0", " "),
-                                "price_num": extract_price_value(best_price)
-                            })
+        # Preenche Origem (RIO)
+        origin_input = page.locator(
+            'input[placeholder*="Saindo de" i], input[aria-label*="Origem" i], input[id*="origin" i], input[name*="origin" i]'
+        ).first
+        await human_type(origin_input, ORIGIN)
+        await page.keyboard.press("ArrowDown")
+        await page.keyboard.press("Enter")
+        await page.wait_for_timeout(1000)
+
+        # Preenche Destino (VCP)
+        dest_input = page.locator(
+            'input[placeholder*="Indo para" i], input[aria-label*="Destino" i], input[id*="destination" i], input[name*="destination" i]'
+        ).first
+        await human_type(dest_input, DEST)
+        await page.keyboard.press("ArrowDown")
+        await page.keyboard.press("Enter")
+        await page.wait_for_timeout(1000)
+
+        # Preenche Datas
+        date_out_input = page.locator(
+            'input[placeholder*="Ida" i], input[aria-label*="Ida" i], input[id*="departure" i]'
+        ).first
+        if await date_out_input.is_visible(timeout=3000):
+            await human_type(date_out_input, DATE_OUT_BR)
+            await page.keyboard.press("Tab")
+
+        date_in_input = page.locator(
+            'input[placeholder*="Volta" i], input[aria-label*="Volta" i], input[id*="return" i]'
+        ).first
+        if await date_in_input.is_visible(timeout=3000):
+            await human_type(date_in_input, DATE_IN_BR)
+            await page.keyboard.press("Escape")
+
+        # Clica em Buscar Voos
+        search_btn = page.locator(
+            'button:has-text("Buscar voos"), button:has-text("Comprar"), button[type="submit"]'
+        ).first
+        await search_btn.click()
+
+        # Aguarda carregamento da vitrine da GOL (b2c.voegol.com.br)
+        await page.wait_for_timeout(14000)
+
+        # 1ª Tentativa: Extração via JSON da API da GOL
+        for payload in api_payloads:
+            raw_str = json.dumps(payload)
+            if "VCP" in raw_str and ("total" in raw_str.lower() or "amount" in raw_str.lower()):
+                matches = re.findall(
+                    r'"departureDateTime"\s*:\s*"[^"]*T(\d{2}:\d{2})[^"]*".*?"arrivalDateTime"\s*:\s*"[^"]*T(\d{2}:\d{2})[^"]*".*?"(?:amount|total)"\s*:\s*(\d+(?:\.\d+)?)',
+                    raw_str
+                )
+                for dep, arr, val in matches:
+                    dep_h = parse_hour(dep)
+                    if 0 <= dep_h <= MAX_OUT_HOUR:
+                        price_fmt = f"R$ {float(val):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+                        flights.append({
+                            "airline": "GOL (API)",
+                            "leg": "Ida",
+                            "departure": dep,
+                            "arrival": arr,
+                            "price": price_fmt,
+                            "price_num": float(val)
+                        })
+
+        # 2ª Tentativa (Fallback): Leitura dos cards renderizados
+        if not flights:
+            body_text = await page.inner_text("body")
+            blocks = re.split(r'\n{2,}', body_text)
+            seen = set()
+            for block in blocks:
+                if "R$" in block and ":" in block:
+                    times = re.findall(r'\b\d{2}:\d{2}\b', block)
+                    prices = re.findall(r'R\$\s*[\d\.]+(?:,\d{2})?', block)
+                    if len(times) >= 2 and prices:
+                        dep_h = parse_hour(times[0])
+                        if 0 <= dep_h <= MAX_OUT_HOUR:
+                            best_price = min(prices, key=extract_price_float)
+                            key = (times[0], times[1], best_price)
+                            if key not in seen:
+                                seen.add(key)
+                                flights.append({
+                                    "airline": "GOL",
+                                    "leg": "Ida",
+                                    "departure": times[0],
+                                    "arrival": times[1],
+                                    "price": best_price.replace("\xa0", " "),
+                                    "price_num": extract_price_float(best_price)
+                                })
 
         if not flights:
-            await page.screenshot(path="debug_azul.png", full_page=True)
-            print("📸 Screenshot salva em debug_azul.png.")
+            await page.screenshot(path="debug_gol.png", full_page=True)
+            print("📸 Screenshot salva em debug_gol.png")
 
     except Exception as e:
-        print(f"⚠️ Aviso Azul Direto: {e}")
-        await page.screenshot(path="debug_azul_error.png")
+        print(f"⚠️ Erro GOL: {e}")
+        await page.screenshot(path="debug_gol_error.png")
     finally:
         await page.close()
 
@@ -217,22 +356,21 @@ async def scrape_azul_direct(context):
 # EXECUÇÃO PRINCIPAL
 # ------------------------------------------------------------------
 async def main():
-    print("🚀 Iniciando monitor de voos...")
-    all_results = []
-
+    print("🚀 Iniciando monitor direto Azul e GOL...")
     try:
         async with async_playwright() as p:
+            # headless=False combinado com xvfb-run no GitHub Actions
             browser = await p.chromium.launch(
-                headless=True,
+                headless=False,
                 args=[
                     "--no-sandbox",
                     "--disable-setuid-sandbox",
                     "--disable-blink-features=AutomationControlled",
-                    "--disable-dev-shm-usage"
+                    "--disable-dev-shm-usage",
+                    "--window-size=1366,900"
                 ]
             )
 
-            # Força idioma, fuso horário e geolocalização do Brasil
             context = await browser.new_context(
                 user_agent=(
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -243,43 +381,40 @@ async def main():
                 timezone_id="America/Sao_Paulo",
                 geolocation={"latitude": -22.9068, "longitude": -43.1729},
                 permissions=["geolocation"],
-                extra_http_headers={"Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8"},
+                extra_http_headers={"Accept-Language": "pt-BR,pt;q=0.9"},
                 viewport={"width": 1366, "height": 900}
             )
 
-            # Remove propriedade navigator.webdriver para evitar bloqueio simples
             await context.add_init_script(
                 "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
             )
 
-            gf_flights = await scrape_google_flights(context)
-            azul_flights = await scrape_azul_direct(context)
+            azul_flights = await scrape_azul(context)
+            gol_flights = await scrape_gol(context)
 
             all_results = sorted(
-                gf_flights + azul_flights,
+                azul_flights + gol_flights,
                 key=lambda x: x["price_num"]
             )
 
             await context.close()
             await browser.close()
 
-            print(f"\n📊 Total de voos encontrados: {len(all_results)}")
-
             if all_results:
-                msg = f"✈️ Monitor de Voos: {ORIGIN} -> {DEST}\n"
-                msg += f"🗓️ Ida: {DATE_OUT} (até {MAX_DEP_HOUR}h) | Volta: {DATE_IN}\n\n"
-                for f in all_results[:10]:
-                    msg += f"📌 {f['source']} | Cia: {f['airline']}\n"
+                msg = f"✈️ Monitor Direto Cias Aéreas: {ORIGIN} -> {DEST}\n"
+                msg += f"🗓️ Ida: {DATE_OUT_BR} (até {MAX_OUT_HOUR}h) | Volta: {DATE_IN_BR}\n\n"
+                for f in all_results[:12]:
+                    msg += f"🏢 Cia: {f['airline']}\n"
                     msg += f"🕒 {f['departure']} -> {f['arrival']} | 💰 {f['price']}\n"
                     msg += "-----------------------------------\n"
                 send_telegram_message(msg)
             else:
                 send_telegram_message(
-                    f"⚠️ Busca concluída ({ORIGIN} -> {DEST} em {DATE_OUT}), mas nenhum voo até {MAX_DEP_HOUR}h foi retornado. Verifique os screenshots de debug no GitHub Actions."
+                    f"⚠️ Busca concluída nos formulários da Azul e GOL ({ORIGIN} -> {DEST} em {DATE_OUT_BR}), mas nenhum voo até {MAX_OUT_HOUR}h foi retornado. Verifique os screenshots de debug no GitHub Actions."
                 )
 
     except Exception:
-        error_msg = f"❌ Erro crítico na execução:\n{traceback.format_exc()[-600:]}"
+        error_msg = f"❌ Erro crítico:\n{traceback.format_exc()[-600:]}"
         print(error_msg)
         send_telegram_message(error_msg)
 
